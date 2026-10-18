@@ -115,11 +115,14 @@ stamped with the still's real timestamp. In both cases the muxer output is cut i
 `ftyp`+`moov` become the init segment, each `moof`+`mdat` pair a fragment. Every HTTP client
 gets the init segment, the fragments since the last keyframe, then live fragments; when the
 printer session ends, every client's response is closed, so the browser reconnects and
-takes the new session's init segment instead of parking on the old timeline. `index.html`
+takes the new session's init segment instead of parking on the old timeline. A `jpeg`
+session builds a fresh encoder and writes its SPS/PPS into that init segment every time, so
+a printer reboot does not leave the stream undecodable. `index.html`
 fetches `stream.mp4` (relative, so it works behind a proxy prefix such as `/webcam/`),
 appends chunks to a `SourceBuffer`, trims old buffer, seeks back near the live edge when it
 runs more than 1.5 s (`rtsps`) or 8 s (`jpeg`) ahead, and reconnects on its own when no
-bytes arrive for 10 s (`rtsps`) or 20 s (`jpeg`).
+bytes arrive for 10 s (`rtsps`) or 20 s (`jpeg`). Every retry waits 1 to 2 s, including
+one after a chunk the browser refuses to append.
 
 ## Contributing
 

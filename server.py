@@ -419,6 +419,9 @@ class Relay:
         enc_host = av.open(io.BytesIO(), mode="w", format="mp4")
         enc = None
         t0 = None
+        # per session, not stats["codec"]: that survives a reconnect, and a session that skips
+        # start_encoding() builds its moov with an empty avcC no browser can decode
+        header_written = False
         try:
             for jpeg in _jpeg_frames(self.host, self._code):
                 frames = dec.decode(av.Packet(jpeg))
@@ -447,11 +450,12 @@ class Relay:
                     pkt.time_base = Fraction(1, TB_HZ)
                     pkt.pts = pkt.dts = ts
                     pkt.duration = JPEG_NOMINAL_GAP
-                    if not self.stats["codec"]:
+                    if not header_written:
                         # the encoder is open now: writing the host's header copies its
                         # SPS/PPS into the template's parameters, which every per-still
                         # container's moov (avcC) is built from
                         enc_host.start_encoding()
+                        header_written = True
                         self.stats["codec"] = _codec_string(bytes(enc.codec_context.extradata or b""))
                     # one container per still: closing it flushes the fragment now. Its
                     # ftyp/moov repeat the first session's and _on_box drops them; its moof

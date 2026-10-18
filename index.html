@@ -143,7 +143,13 @@
   function appendNext() {
     if (!sb || sb.updating || !pending.length) return
     const chunk = pending.shift()
-    try { sb.appendBuffer(chunk) } catch (e) { setState('append failed: ' + e.message); restart() }
+    try { sb.appendBuffer(chunk) } catch (e) {
+      // wait like the other retry paths: an undecodable stream fails on every connection
+      setState('append failed: ' + e.message)
+      sb = null
+      const gen = generation
+      setTimeout(() => { if (gen === generation) restart() }, 1000)
+    }
   }
 
   function trimBuffer() {
