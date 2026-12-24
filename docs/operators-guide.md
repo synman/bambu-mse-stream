@@ -50,7 +50,7 @@ correctly when it appears.
 | `MUX_RTSPS`, `MUX_JPEG` | `server.py` | see above | `frag_duration` is in microseconds |
 | `X264_JPEG` | `server.py` | `ultrafast`, crf 22, intra-only | encoder settings for the `jpeg` family |
 | `RATE_WINDOW` | `server.py` | `10` s | window the `/stats` rates average over |
-| `REPEAT_WARN_S` | `server.py` | `300` s | a camera error that repeats is a `WARNING` once per this long, with the count since the last. The first and each new kind warn at once, the rest are `DEBUG` |
+| `REPEAT_WARN_S` | `server.py` | `300` s | a camera error that repeats is a `WARNING` once per this long per error class, with the count since the last. The first and each new kind warn at once, the rest are `DEBUG` |
 | `TB_HZ` | `server.py` | `90000` | H.264 RTP clock, do not change |
 
 ## Start

@@ -118,7 +118,7 @@ No line holds an access code, a printer address, a printer name or a full URL. A
 `printer 1`, `printer 2` and so on, in the order of the printer list. A camera error is logged by
 its class. Its text, with the access code masked, is `last_error` in `/stats`. A camera that stays
 off fails every 2 s: the first failure and each new kind are a `WARNING`, repeats are `DEBUG`, and
-one `WARNING` every 5 minutes gives the count since the last.
+one `WARNING` every 5 minutes per kind gives the count since the last.
 
 ## Project structure
 

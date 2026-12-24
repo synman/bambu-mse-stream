@@ -200,7 +200,7 @@ class Relay:
     def __init__(self, name: str, host: str, code: str, camera: str | None):
         self.name = name
         self.label = f"printer {next(self._made)}"  # for a log line: the name can be a serial number
-        self._fail_kind, self._fail_warned, self._fail_repeats = "", 0.0, 0  # see _log_reader_error
+        self._fails: dict[str, list[float]] = {}  # error class -> [last WARNING time, repeats since]
         self.host = host
         self._code = code
         self._camera_cfg = camera
@@ -386,21 +386,22 @@ class Relay:
             time.sleep(2)
 
     def _log_reader_error(self, kind: str) -> None:
-        """WARNING for a new kind of error and once per REPEAT_WARN_S after that, DEBUG between.
+        """WARNING for a new kind of error and once per REPEAT_WARN_S per kind after that, DEBUG between.
 
         A printer that is off fails every 2 s. The error's own text can hold the printer's
         address, so the line has the class only.
         """
         now = time.monotonic()
-        if kind != self._fail_kind or now - self._fail_warned >= REPEAT_WARN_S:
-            if kind == self._fail_kind and self._fail_repeats:
-                log.warning("%s: reader error: %s, %d more since the last report", self.label, kind, self._fail_repeats)
-            else:
-                log.warning("%s: reader error: %s", self.label, kind)
-            self._fail_kind, self._fail_warned, self._fail_repeats = kind, now, 0
-        else:
-            self._fail_repeats += 1
+        seen = self._fails.get(kind)
+        if seen is not None and now - seen[0] < REPEAT_WARN_S:
+            seen[1] += 1
             log.debug("%s: reader error: %s", self.label, kind)
+        elif seen is not None and seen[1]:
+            log.warning("%s: reader error: %s, %d more since the last report", self.label, kind, int(seen[1]))
+            self._fails[kind] = [now, 0]
+        else:
+            log.warning("%s: reader error: %s", self.label, kind)
+            self._fails[kind] = [now, 0]
 
     def _run_rtsps(self) -> None:
         url = f"rtsps://bblp:{self._code}@{self.host}:322/streaming/live/1"

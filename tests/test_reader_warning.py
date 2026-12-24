@@ -45,3 +45,12 @@ def test_a_reader_error_that_goes_on_warns_again_after_the_interval_with_its_cou
         relay._log_reader_error("ConnectionRefusedError")
     assert _levels(caplog) == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING]
     assert "2 more since the last report" in caplog.records[-1].getMessage()
+
+
+def test_two_kinds_of_reader_error_taking_turns_do_not_bring_the_flood_back(caplog):
+    relay = _relay()
+    with caplog.at_level(logging.DEBUG, logger=server.PACKAGE):
+        for _ in range(4):
+            relay._log_reader_error("TimeoutError")
+            relay._log_reader_error("OSError")
+    assert _levels(caplog) == [logging.WARNING] * 2 + [logging.DEBUG] * 6
