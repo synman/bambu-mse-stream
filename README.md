@@ -44,6 +44,12 @@ beside Bambu Studio or any other viewer, and is safe to start and stop during a 
   iPhone Safari before 17.1 has no MediaSource; the page shows `api none` and plays nothing
 - `ffprobe` (from FFmpeg) only if you run `docs/runbook.md`; the relay itself does not use it
 
+## Dependencies
+
+- Always: `av` (PyAV), which bundles FFmpeg.
+- Tests only: `pytest`, `pytest-timeout`.
+- Runbook only: the `ffprobe` program.
+
 ## Setup
 
 ```bash
@@ -92,7 +98,7 @@ that has some.
 
 ## Logging
 
-The relay writes every log line to stderr and to no file. It keeps no log of its own, so what
+This program writes no log file of its own. Every line goes to stderr, so what
 bounds the output is whatever collects stderr: in a container, give the run command Docker's limits,
 `--log-opt max-size=10m --log-opt max-file=5`. A shell redirect to a file has no bound.
 
@@ -108,8 +114,11 @@ camera reconnect. Remove the file and it goes back. A raised level with no end t
 60 minutes after the file was written. `WARNING` and above can never be turned off. The file's
 format is at the top of `log_switch.py`. Only the relay's own logger, `bambu_mse_stream`, moves.
 
-No line holds an access code, a printer address or a full URL. A camera error is logged by its
-class. Its text, with the access code masked, is `last_error` in `/stats`.
+No line holds an access code, a printer address, a printer name or a full URL. A printer is
+`printer 1`, `printer 2` and so on, in the order of the printer list. A camera error is logged by
+its class. Its text, with the access code masked, is `last_error` in `/stats`. A camera that stays
+off fails every 2 s: the first failure and each new kind are a `WARNING`, repeats are `DEBUG`, and
+one `WARNING` every 5 minutes gives the count since the last.
 
 ## Project structure
 
@@ -148,6 +157,6 @@ one after a chunk the browser refuses to append.
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `python3 -m py_compile server.py` before sending
-a change, and update `docs/` when behaviour or configuration changes. Licensed under
+Issues and pull requests are welcome. Run `python3 -m py_compile server.py` and
+`python3 -m pytest -q` before sending a change, and update `docs/` when behaviour or configuration changes. Licensed under
 GPL-3.0, see `LICENSE`.

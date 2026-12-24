@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import itertools
 import json
 import logging
 import os
@@ -76,6 +77,7 @@ X264_JPEG = {"preset": "ultrafast", "tune": "zerolatency", "crf": "22", "x264-pa
 TB_HZ = 90000
 JPEG_NOMINAL_GAP = 2 * TB_HZ  # the A1 sends a still every 2 to 3 s
 RATE_WINDOW = 10.0  # seconds the /stats rates average over
+REPEAT_WARN_S = 300.0  # a reader error that repeats is reported at WARNING once per this many seconds
 
 
 def _codec_string(ex: bytes) -> str:
@@ -193,8 +195,12 @@ def _jpeg_frames(host: str, code: str, timeout: float = 15.0):
 class Relay:
     """One printer: one camera reader, fMP4 fan-out to HTTP clients, JPEG snapshots."""
 
+    _made = itertools.count(1)
+
     def __init__(self, name: str, host: str, code: str, camera: str | None):
         self.name = name
+        self.label = f"printer {next(self._made)}"  # for a log line: the name can be a serial number
+        self._fail_kind, self._fail_warned, self._fail_repeats = "", 0.0, 0  # see _log_reader_error
         self.host = host
         self._code = code
         self._camera_cfg = camera
@@ -374,11 +380,27 @@ class Relay:
             except Exception as e:  # noqa: BLE001
                 msg = (type(e).__name__ + ": " + str(e)[:200]).replace(self._code, "****")
                 self.stats["last_error"] = msg
-                # the error's own text can hold the printer's address, so the line has the class only
-                log.warning("%s: reader error: %s", self.name, type(e).__name__)
+                self._log_reader_error(type(e).__name__)
             self._reset_stream()
             self.stats["reconnects"] += 1
             time.sleep(2)
+
+    def _log_reader_error(self, kind: str) -> None:
+        """WARNING for a new kind of error and once per REPEAT_WARN_S after that, DEBUG between.
+
+        A printer that is off fails every 2 s. The error's own text can hold the printer's
+        address, so the line has the class only.
+        """
+        now = time.monotonic()
+        if kind != self._fail_kind or now - self._fail_warned >= REPEAT_WARN_S:
+            if kind == self._fail_kind and self._fail_repeats:
+                log.warning("%s: reader error: %s, %d more since the last report", self.label, kind, self._fail_repeats)
+            else:
+                log.warning("%s: reader error: %s", self.label, kind)
+            self._fail_kind, self._fail_warned, self._fail_repeats = kind, now, 0
+        else:
+            self._fail_repeats += 1
+            log.debug("%s: reader error: %s", self.label, kind)
 
     def _run_rtsps(self) -> None:
         url = f"rtsps://bblp:{self._code}@{self.host}:322/streaming/live/1"
@@ -417,7 +439,7 @@ class Relay:
                 try:
                     oc.close()
                 except Exception as e:  # noqa: BLE001
-                    log.debug("%s: closing the output failed: %s", self.name, type(e).__name__)
+                    log.debug("%s: closing the output failed: %s", self.label, type(e).__name__)
         finally:
             ic.close()
 
@@ -481,7 +503,7 @@ class Relay:
             try:
                 enc_host.close()
             except Exception as e:  # noqa: BLE001
-                log.debug("%s: closing the encoder failed: %s", self.name, type(e).__name__)
+                log.debug("%s: closing the encoder failed: %s", self.label, type(e).__name__)
 
 
 def _frame_to_jpeg(frame) -> bytes:
@@ -500,16 +522,28 @@ def _frame_to_jpeg(frame) -> bytes:
     return out.getvalue()
 
 
+ROUTES = ("/", "/printers", "/stats", "/stream.mp4", "/snapshot.jpg")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        """A request that raised: one line with the error's class, never its text or the client's address."""
+        log.error("request failed: %s", sys.exc_info()[0].__name__)
+
+
 class Handler(BaseHTTPRequestHandler):
     relays: dict[str, Relay] = {}
 
     def log_request(self, code="-", size="-"):
         """One line per request: the route, never the query, which holds what the caller sent."""
-        log.debug("request route=%s status=%s", urlsplit(self.path).path if hasattr(self, "path") else "-", code)
+        path = urlsplit(getattr(self, "path", "")).path
+        log.debug("request route=%s status=%s", path if path in ROUTES else "other", code)
 
     def log_message(self, fmt, *args):
-        """What the HTTP server itself reports, such as a malformed request: quoted and cut."""
-        log.debug("http: %.120r", fmt % args)
+        """What the HTTP server itself reports, such as a malformed request. Its text quotes the client."""
+        log.debug("http: refused a request, status=%s", args[0] if args else "-")
 
     def _relay(self, query: dict) -> Relay | None:
         name = (query.get("printer") or [next(iter(self.relays))])[0]
@@ -539,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 jpeg = relay.snapshot()
             except Exception as e:  # noqa: BLE001
-                log.warning("%s: snapshot failed: %s", relay.name, type(e).__name__)
+                log.warning("%s: snapshot failed: %s", relay.label, type(e).__name__)
                 jpeg = None
             if jpeg:
                 self._send(200, "image/jpeg", jpeg)
@@ -583,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(frag)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, queue.Empty, OSError) as e:
-            log.debug("%s: stream client ended: %s", relay.name, type(e).__name__)
+            log.debug("%s: stream client ended: %s", relay.label, type(e).__name__)
         finally:
             relay.unsubscribe(q)
 
@@ -621,11 +655,10 @@ def main() -> None:
         camera = p.get("camera") or None
         if camera not in (None, "rtsps", "jpeg"):
             sys.exit(f"printer {p['name']!r}: camera must be rtsps or jpeg")
-        Handler.relays[p["name"]] = Relay(p["name"], p["host"], p["access_code"], camera)
-        log.info("printer %s: camera %s", p["name"], camera or "detect")
+        relay = Handler.relays[p["name"]] = Relay(p["name"], p["host"], p["access_code"], camera)
+        log.info("%s: camera %s", relay.label, camera or "detect")
 
-    srv = ThreadingHTTPServer((args.bind, args.port), Handler)
-    srv.daemon_threads = True
+    srv = Server((args.bind, args.port), Handler)
     log.info("viewer listening on port %d, %s", args.port, "this machine only" if args.bind == "127.0.0.1" else "every address")
     try:
         srv.serve_forever()

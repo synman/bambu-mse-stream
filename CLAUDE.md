@@ -11,7 +11,7 @@
 
 - `python3 -m py_compile server.py`
 - Live check: `docs/runbook.md` (ffprobe the source, start the relay, compare `/stats`)
-- No test suite. The runbook is the verification.
+- Tests: `python3 -m pytest -q -p no:cacheprovider` from the repo root, with a python that has `av`, `pytest` and `pytest-timeout`. `tests/` holds them, `pytest.ini` sets a 120 s limit per test.
 
 ## Architecture
 

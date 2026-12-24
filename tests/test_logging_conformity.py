@@ -611,7 +611,11 @@ def _fit_switch(monkeypatch):
 
 
 def _child(switch_file: Path):
-    """The real program. Nothing answers at its camera, so it writes a WARNING every two seconds."""
+    """The real program. Nothing answers at its camera, so it writes a WARNING every two seconds.
+
+    The relay reports a repeated camera error at WARNING once per `REPEAT_WARN_S`. The check needs a
+    line per request, so the child runs with that interval at 0, which is every failure at WARNING.
+    """
     with socket.create_server(("localhost", 0)) as free:
         port = free.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith("BAMBU_")}
@@ -620,8 +624,9 @@ def _child(switch_file: Path):
 
     def start():
         return subprocess.Popen(
-            [sys.executable, str(ROOT / "server.py"), "--bind", "localhost", "--port", str(port)],
-            env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+            [sys.executable, "-c", "import server; server.REPEAT_WARN_S = 0; server.main()",
+             "--bind", "localhost", "--port", str(port)],
+            cwd=ROOT, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
             start_new_session=True,
         )  # fmt: skip
 
