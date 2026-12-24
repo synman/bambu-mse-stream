@@ -22,6 +22,7 @@
   one closed-at-once container per still, keep the still for snapshots. Both split the muxer output into MP4
   boxes and fan `moof`+`mdat` fragments to HTTP clients; new clients get the init segment
   plus the fragments since the last keyframe. `/stats` rates average over 10 s.
+- `log_switch.py`: the shared log level switch, a whole copy. `server.py` imports it, so it ships beside it. Lines go to stderr only. Settings `BAMBU_MSE_STREAM_LOG_LEVEL` and `BAMBU_MSE_STREAM_LOG_SWITCH`.
 - `index.html`: printer picker from `/printers`, MediaSource player with per-family
   live-edge limits (1.5 s / 8 s), buffer trim, FPS HUD, `/stats` poll, snapshot link.
 - Credentials: `BAMBU_PRINTERS` JSON or `BAMBU_HOSTNAME`/`BAMBU_ACCESS_CODE` from the

@@ -97,7 +97,7 @@ The run is good when every line holds:
 | 1 | `401 Unauthorized` | wrong access code |
 | 1 | codec `hevc` | out of scope; note the firmware version and stop |
 | 2 | `camera` stays empty | neither port answers; see step 1's first row |
-| 2 | `reconnects` climbing | run `python3 server.py -v` and read the libav error line |
+| 2 | `reconnects` climbing | read `last_error` in `/stats` for the libav error text. The log line names only the error's class |
 | 3 | `503 no frame yet` | no keyframe yet; wait a few seconds and retry |
 | 3 | `ffprobe` says `moov atom not found` | the capture ended before `moov`; rerun with a longer `--max-time` |
 | 4 | fps far below `server in` | browser-side; check `dropped`, close other tabs, try another browser |

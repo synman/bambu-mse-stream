@@ -73,7 +73,7 @@ python3 server.py --bind 0.0.0.0          # reachable from other devices on the 
 
 Add `"camera":"rtsps"` or `"camera":"jpeg"` to an entry (or set `BAMBU_CAMERA` for the
 single-printer form) to skip detection. `BAMBU_NAME` names the single printer; `--port`
-moves the listener; `-v` logs every request.
+moves the listener; `-v` starts at `DEBUG`, which logs every request.
 
 Open the URL. The page lists the printers in a picker (top right), starts the stream and
 shows an FPS meter (top left). Every route takes `?printer=<name>`; without it the first
@@ -90,12 +90,34 @@ configured printer is used.
 The relay has no authentication. Bind to `127.0.0.1` (the default) or put it behind a proxy
 that has some.
 
+## Logging
+
+The relay writes every log line to stderr and to no file. It keeps no log of its own, so what
+bounds the output is whatever collects stderr: in a container, give the run command Docker's limits,
+`--log-opt max-size=10m --log-opt max-file=5`. A shell redirect to a file has no bound.
+
+The level can change while the relay runs:
+
+| Setting | What it does |
+|---|---|
+| `BAMBU_MSE_STREAM_LOG_LEVEL` | the level at start: `DEBUG`, `INFO` (default) or `WARNING`. `-v` is the same as `DEBUG` |
+| `BAMBU_MSE_STREAM_LOG_SWITCH` | path of the switch file. Default: `log-switch` beside `server.py` |
+
+Write `DEBUG` into the switch file and the relay follows within a second of its next request or
+camera reconnect. Remove the file and it goes back. A raised level with no end time ends by itself
+60 minutes after the file was written. `WARNING` and above can never be turned off. The file's
+format is at the top of `log_switch.py`. Only the relay's own logger, `bambu_mse_stream`, moves.
+
+No line holds an access code, a printer address or a full URL. A camera error is logged by its
+class. Its text, with the access code masked, is `last_error` in `/stats`.
+
 ## Project structure
 
 | File | Role |
 |---|---|
 | `server.py` | per-printer camera reader (RTSPS passthrough or JPEG→H.264), fMP4 remux, HTTP fan-out, snapshots, `/stats` |
 | `index.html` | viewer page: printer picker, MediaSource plumbing, live-edge control, FPS meter |
+| `log_switch.py` | the log level switch `server.py` imports. Deploy it beside `server.py` |
 | `requirements.txt` | `av>=14.0.0` |
 | `docs/operators-guide.md` | how it works, configuration, verification, failure branches |
 | `docs/runbook.md` | measuring a printer's stream, step by step |

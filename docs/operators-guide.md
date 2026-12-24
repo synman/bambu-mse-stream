@@ -44,7 +44,9 @@ correctly when it appears.
 | `BAMBU_CAMERA` | env | detect | `rtsps` or `jpeg` for the single-printer form |
 | `--port` | flag | `8765` | HTTP listen port |
 | `--bind` | flag | `127.0.0.1` | `0.0.0.0` exposes the streams to the LAN with no auth |
-| `-v` | flag | off | debug logging, includes one line per HTTP request |
+| `-v` | flag | off | start at `DEBUG`, which includes one line per HTTP request |
+| `BAMBU_MSE_STREAM_LOG_LEVEL` | env | `INFO` | level at start: `DEBUG`, `INFO` or `WARNING` |
+| `BAMBU_MSE_STREAM_LOG_SWITCH` | env | `log-switch` beside `server.py` | the switch file that changes the level while the relay runs. See the README, Logging |
 | `MUX_RTSPS`, `MUX_JPEG` | `server.py` | see above | `frag_duration` is in microseconds |
 | `X264_JPEG` | `server.py` | `ultrafast`, crf 22, intra-only | encoder settings for the `jpeg` family |
 | `RATE_WINDOW` | `server.py` | `10` s | window the `/stats` rates average over |

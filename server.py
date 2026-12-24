@@ -48,7 +48,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import av
 
-log = logging.getLogger("bambu-mse-stream")
+from log_switch import Switch  # noqa: E402
+
+# The level: BAMBU_MSE_STREAM_LOG_LEVEL at start, then the switch file while the relay runs.
+PACKAGE = "bambu_mse_stream"
+log = logging.getLogger(PACKAGE)
+switch: Switch | None = None  # made in main(), once the start level is known
 HERE = Path(__file__).resolve().parent
 
 # rtsp over TLS; the printer's self-signed certificate is not verified
@@ -94,7 +99,8 @@ def detect_camera(host: str) -> str:
     try:
         with socket.create_connection((host, 322), timeout=3):
             return "rtsps"
-    except OSError:
+    except OSError as e:
+        log.debug("detect_camera: port 322 did not answer, taking jpeg: %s", type(e).__name__)
         return "jpeg"
 
 
@@ -158,8 +164,8 @@ def _jpeg_frames(host: str, code: str, timeout: float = 15.0):
     ctx.verify_mode = ssl.CERT_NONE
     try:
         ctx.set_ciphers("DEFAULT@SECLEVEL=0")  # the printer's leaf key is short
-    except ssl.SSLError:
-        pass
+    except ssl.SSLError as e:
+        log.debug("jpeg login: this OpenSSL has no security level 0: %s", type(e).__name__)
     raw = socket.create_connection((host, 6000), timeout=timeout)
     with ctx.wrap_socket(raw, server_hostname=host) as s:
         s.settimeout(timeout)
@@ -355,6 +361,8 @@ class Relay:
     # -- reader -------------------------------------------------------------
     def _reader(self) -> None:
         while True:
+            if switch is not None:
+                switch.check()  # a relay with no viewer still follows the switch file
             try:
                 # stats["camera"] is only written once a session is up, so a printer that is
                 # off (322 refused → "jpeg") does not flip an RTSPS printer's family
@@ -366,7 +374,8 @@ class Relay:
             except Exception as e:  # noqa: BLE001
                 msg = (type(e).__name__ + ": " + str(e)[:200]).replace(self._code, "****")
                 self.stats["last_error"] = msg
-                log.warning("%s: reader error: %s", self.name, msg)
+                # the error's own text can hold the printer's address, so the line has the class only
+                log.warning("%s: reader error: %s", self.name, type(e).__name__)
             self._reset_stream()
             self.stats["reconnects"] += 1
             time.sleep(2)
@@ -407,8 +416,8 @@ class Relay:
             finally:
                 try:
                     oc.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    log.debug("%s: closing the output failed: %s", self.name, type(e).__name__)
         finally:
             ic.close()
 
@@ -471,8 +480,8 @@ class Relay:
         finally:
             try:
                 enc_host.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                log.debug("%s: closing the encoder failed: %s", self.name, type(e).__name__)
 
 
 def _frame_to_jpeg(frame) -> bytes:
@@ -494,14 +503,21 @@ def _frame_to_jpeg(frame) -> bytes:
 class Handler(BaseHTTPRequestHandler):
     relays: dict[str, Relay] = {}
 
-    def log_message(self, fmt, *args):  # quiet
-        log.debug(fmt, *args)
+    def log_request(self, code="-", size="-"):
+        """One line per request: the route, never the query, which holds what the caller sent."""
+        log.debug("request route=%s status=%s", urlsplit(self.path).path if hasattr(self, "path") else "-", code)
+
+    def log_message(self, fmt, *args):
+        """What the HTTP server itself reports, such as a malformed request: quoted and cut."""
+        log.debug("http: %.120r", fmt % args)
 
     def _relay(self, query: dict) -> Relay | None:
         name = (query.get("printer") or [next(iter(self.relays))])[0]
         return self.relays.get(name)
 
     def do_GET(self):  # noqa: N802
+        if switch is not None:
+            switch.check()
         parts = urlsplit(self.path)
         query = parse_qs(parts.query)
         path = parts.path
@@ -523,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 jpeg = relay.snapshot()
             except Exception as e:  # noqa: BLE001
-                log.warning("%s: snapshot failed: %s", relay.name, e)
+                log.warning("%s: snapshot failed: %s", relay.name, type(e).__name__)
                 jpeg = None
             if jpeg:
                 self._send(200, "image/jpeg", jpeg)
@@ -566,8 +582,8 @@ class Handler(BaseHTTPRequestHandler):
                     break  # the session ended; the client reconnects for the new one
                 self.wfile.write(frag)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, queue.Empty, OSError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, queue.Empty, OSError) as e:
+            log.debug("%s: stream client ended: %s", relay.name, type(e).__name__)
         finally:
             relay.unsubscribe(q)
 
@@ -592,24 +608,29 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 to view from another device on the LAN")
-    ap.add_argument("-v", action="store_true", help="debug logging")
+    ap.add_argument("-v", action="store_true", help="start at DEBUG, the same as BAMBU_MSE_STREAM_LOG_LEVEL=DEBUG")
     args = ap.parse_args()
-    logging.basicConfig(level=logging.DEBUG if args.v else logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    global switch
+    environ = dict(os.environ, BAMBU_MSE_STREAM_LOG_LEVEL="DEBUG") if args.v else None
+    # One logging setup: every line goes to stderr, the root stays at WARNING. See log_switch.py.
+    switch = Switch("BAMBU_MSE_STREAM", package=PACKAGE, environ=environ,
+                    path=os.environ.get("BAMBU_MSE_STREAM_LOG_SWITCH") or HERE / "log-switch")
+    switch.start()
 
     for p in load_printers():
         camera = p.get("camera") or None
         if camera not in (None, "rtsps", "jpeg"):
             sys.exit(f"printer {p['name']!r}: camera must be rtsps or jpeg")
         Handler.relays[p["name"]] = Relay(p["name"], p["host"], p["access_code"], camera)
-        log.info("printer %s: host %s camera %s", p["name"], p["host"], camera or "detect")
+        log.info("printer %s: camera %s", p["name"], camera or "detect")
 
     srv = ThreadingHTTPServer((args.bind, args.port), Handler)
     srv.daemon_threads = True
-    log.info("viewer: http://%s:%d/", "localhost" if args.bind == "127.0.0.1" else args.bind, args.port)
+    log.info("viewer listening on port %d, %s", args.port, "this machine only" if args.bind == "127.0.0.1" else "every address")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
-        pass
+        log.info("stopped by the keyboard")
 
 
 if __name__ == "__main__":
