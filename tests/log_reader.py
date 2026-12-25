@@ -19,7 +19,8 @@ Every logger a file writes a line through has a name that a switch of the produc
 No log grows for ever: `unbounded_sinks` names each place a file grows with no cap, and
 `bound_settings` the size cap, kept count and age settings the code names. `log_files` names the
 places it sees a file opened to hold log lines, capped or not. Both see only the forms that the
-docstring of `log_files` allows for.
+docstring of `log_files` allows for. `job_redirects` names the files that a job file the repo ships
+sends stdout or stderr to, and `shared_targets` those that two job files name.
 
 The reader judges what the source spells out. It does not run it, so a call through a name it
 cannot resolve is not seen, and it does not follow a call into another file.
@@ -29,16 +30,21 @@ from __future__ import annotations
 
 import ast
 import functools
+import html
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 LOG_METHODS = {"debug", "info", "warning", "error", "exception", "critical", "log"}
 SETUP_CALLS = {"logging.basicConfig", "logging.config.dictConfig", "logging.config.fileConfig"}
 _STDOUT = {"sys.stdout", "sys.__stdout__"}
 _STDOUT_WRITES = {f"{o}{part}.{how}" for o in _STDOUT for part in ("", ".buffer") for how in ("write", "writelines")}
+_WARNING_METHODS = {"warning", "warn", "error", "exception", "critical", "fatal"}
+_WARNING_LEVELS = {f"logging.{level}" for level in ("WARNING", "WARN", "ERROR", "CRITICAL", "FATAL")}
 _SKIP_DIRS = {
     ".git", "node_modules", "dist", "build", "__pycache__", ".pytest_cache", ".ruff_cache",
     ".venv", "venv", "tests", "test", "evaluations", "examples", "docs",
@@ -92,12 +98,12 @@ _SCRIPT_KEY = re.compile(r"(?:project|tool\.poetry)\.(?:gui-)?scripts(?:\.|$)")
 SMALL_FUNCTION = 5
 
 
-def _git_files(root: Path, untracked: bool) -> list[str] | None:
-    """Git's Python files under `root`, from one process. None where git cannot answer."""
+def _git_files(root: Path, untracked: bool, pattern: str = "*.py") -> list[str] | None:
+    """Git's files under `root` that fit `pattern`, from one process. None where git cannot answer."""
     which = ["--cached", "--others", "--exclude-standard"] if untracked else ["--cached"]
     try:
         listed = subprocess.run(
-            ["git", "ls-files", "-z", *which, "--", "*.py"],
+            ["git", "ls-files", "-z", *which, "--", pattern],
             cwd=root, capture_output=True, text=True, check=True, timeout=30,
         ).stdout  # fmt: skip
     except (OSError, subprocess.SubprocessError):
@@ -358,6 +364,84 @@ def silent_excepts(root: Path, files: list[str]) -> list[str]:
             if all(isinstance(n, (ast.Pass, ast.Continue)) or _is_ellipsis(n) for n in body):
                 found.append(node.lineno)
         out += [f"{name}:{line}" for line in sorted(found)]
+    return out
+
+
+def _nodes_by_loop(body: list[ast.stmt], in_loop: bool, loops: tuple[type, ...]):
+    """Every node under a body, with whether its innermost loop is one of `loops`.
+
+    `in_loop` is the answer for the body itself. A function, lambda or class is not entered.
+    """
+    todo = [(node, in_loop) for node in body]
+    while todo:
+        node, held = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        yield node, held
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            body_of = {id(child) for child in node.body}  # the `else` of a loop is not inside it
+            inside = isinstance(node, loops)
+            todo += [(child, inside if id(child) in body_of else held) for child in ast.iter_child_nodes(node)]
+        else:
+            todo += [(child, held) for child in ast.iter_child_nodes(node)]
+
+
+def _receiver_names(node: ast.AST) -> str:
+    """Every name on the way to what a method is called on, through calls and indexes.
+
+    `logging.getLogger(x).getChild(y)` reads `logging.getLogger.getChild`, and `loggers[0]` reads `loggers`.
+    """
+    names = []
+    while isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+        if isinstance(node, ast.Attribute):
+            names.append(node.attr)
+        node = node.func if isinstance(node, ast.Call) else node.value
+    if isinstance(node, ast.Name):
+        names.append(node.id)
+    return ".".join(reversed(names))
+
+
+def _warns_or_worse(node: ast.AST, aliases: dict[str, str]) -> bool:
+    """`<...log...>.warning(...)` and the levels above it, or `.log(<such a level>, ...)`."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        return False
+    if "log" not in _receiver_names(node.func.value).lower():
+        return False
+    if node.func.attr in _WARNING_METHODS:
+        return True
+    if node.func.attr != "log" or not node.args:
+        return False
+    level = node.args[0]
+    if isinstance(level, ast.Constant):
+        return type(level.value) is int and level.value >= 30
+    return _dotted(level, aliases) in _WARNING_LEVELS
+
+
+def loop_handlers_that_go_on(root: Path, files: list[str]) -> list[str]:
+    """Handlers in a `for` loop that log a warning or worse and go on: one line for each item can follow.
+
+    A list to read beside the real log, not a count of faults. Each entry is the line of the handler's
+    first such call, and a line is named once.
+    """
+    scopes = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    out = []
+    for name in files:
+        tree = _tree(root, name)
+        aliases = _aliases(tree)
+        found = []
+        for scope in (n for n in _walk(tree) if isinstance(n, scopes)):
+            for handler, in_for in _nodes_by_loop(scope.body, False, (ast.For, ast.AsyncFor)):
+                if not (in_for and isinstance(handler, ast.ExceptHandler)):
+                    continue
+                lines, leaves = [], False
+                for node, own_loop in _nodes_by_loop(handler.body, False, (ast.For, ast.AsyncFor, ast.While)):
+                    if isinstance(node, (ast.Raise, ast.Return)) or (isinstance(node, ast.Break) and not own_loop):
+                        leaves = True
+                    elif _warns_or_worse(node, aliases):
+                        lines.append(node.lineno)
+                if lines and not leaves:
+                    found.append(min(lines))
+        out += [f"{name}:{line}" for line in sorted(set(found))]  # a handler nested in one names the same line
     return out
 
 
@@ -2420,6 +2504,322 @@ def log_files(root: Path, files: list[str], allowed: frozenset[str] = frozenset(
     return out
 
 
+class Redirect(NamedTuple):
+    """One place a job file sends a stream to a file. A target of "" is one the source does not spell."""
+
+    where: str
+    stream: str
+    target: str
+
+
+_JOB_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__"}
+_JOB_SIZE = 1 << 20
+_PROSE = (".md", ".rst", ".txt", ".adoc", ".asciidoc", ".org")
+_UTF16 = (b"\xff\xfe", b"\xfe\xff")
+_JOB_KEY_BYTES = re.compile(rb"Standard(?:Output|Error|OutPath|ErrorPath)")
+_PLIST_KEY = re.compile(r"<key>\s*Standard(Out|Error)Path\s*</key>(?:((?:(?!<key>).)*?)<string>(.*?)</string>)?", re.S)
+_XML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_UNIT_LINE = re.compile(r"[ \t]*Standard(Output|Error)[ \t]*=(.*)")
+_UNIT_ANYWHERE = re.compile(r"Standard(Output|Error)[ \t]*=(.*)")
+_UNIT_FILE = re.compile(r"(?:append|file|truncate):(.*)")
+_UNIT_NO_FILE = re.compile(r"(?:(?:journal|kmsg)(?:\+console)?|inherit|null|syslog|tty|socket|fd(?::[\w.-]*)?)(?![\w+:/-])")
+_UNIT_PATTERN = re.compile(r"[(\[\\.^?*]")
+_KEY_NAME = re.compile(r"Standard(Out|Error)Path")
+_JOB_KEY = re.compile(r"Standard(?:Output|Error|OutPath|ErrorPath)")
+_SHELL_LINE = re.compile(r"#!.*[/\s](?:ba|da|k|z)?sh(?:\s|$)")
+_SHELL_NAME = (".sh", ".bash", ".zsh")
+_SHELL_PART = re.compile(r"""("[^"]*"|'[^']*')|(;|&&|\|\||(?<![>&])&(?![>&]))""")
+_APPEND = re.compile(r"""(&|2)?>>?\s*((?:"[^"]*"|'[^']*'|[^\s;&|<>()"'])+)""")
+_NOT_SPELLED = re.compile(r"[${%<@]")
+
+
+def _walked(root: Path, skip: frozenset[str] = frozenset()):
+    """Each file under a folder git does not list, as a path from it. A nested repository answers for itself."""
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _JOB_SKIP_DIRS | skip and not (Path(base) / d / ".git").exists()]
+        yield from ((Path(base) / name).relative_to(root).as_posix() for name in files)
+
+
+def _big_file_holds_a_key(path: Path) -> bool:
+    """Whether a text file of 1 MB or more names a job key. It is read in pieces and never kept whole."""
+    tail = b""
+    with path.open("rb") as stream:
+        wide = stream.read(2) in _UTF16
+        stream.seek(0)
+        while chunk := stream.read(_JOB_SIZE):
+            if wide:
+                chunk = chunk.replace(b"\0", b"")
+            elif b"\0" in chunk:
+                return False
+            if _JOB_KEY_BYTES.search(tail + chunk):
+                return True
+            tail = chunk[-32:]
+    return False
+
+
+def _job_files(root: Path, descriptor: str = "", skip: frozenset[str] = frozenset()):
+    """Each shipped text file that could be or write a job file, as `(path, text)`.
+
+    Bytes that are not UTF-8 are kept as a mark, since every key read here is ASCII. A file with a
+    UTF-16 mark is read as UTF-16. Any other file with a zero byte is binary and is left out. A text
+    file of 1 MB or more that names a job key raises: it is not read, and it may not pass unread.
+    """
+    listed = _git_files(root, True, "*")
+    if listed is None or not (listed or (root / ".git").exists()):
+        listed = list(_walked(root, skip))
+    if descriptor and (root / descriptor).is_file():
+        listed = [*listed, descriptor]
+    for name in sorted(set(listed)):
+        parts = Path(name).parts
+        last = parts[-1]
+        if {"tests", "test"} & set(parts) or last == "conftest.py" or last.lower().endswith(_PROSE):
+            continue
+        if last.endswith("_test.py") or (last.startswith("test_") and last.endswith(".py")):
+            continue
+        path = root / name
+        if not path.is_file():
+            continue
+        size = path.stat().st_size
+        if size >= _JOB_SIZE:
+            if _big_file_holds_a_key(path):
+                raise ValueError(f"{name} names a job key and holds {size} bytes: a job file is read under {_JOB_SIZE}")
+            continue
+        data = path.read_bytes()
+        if data.startswith(_UTF16):
+            yield name, data.decode("utf-16", errors="replace")
+        elif b"\0" not in data:
+            yield name, data.decode("utf-8-sig", errors="replace")
+
+
+def _plist_redirects(text: str):
+    """`(line, stream, target)` for each launchd output key, the target from the `<string>` after it."""
+    text = _XML_COMMENT.sub(lambda found: "\n" * found[0].count("\n"), text)
+    for found in _PLIST_KEY.finditer(text):
+        line = text.count("\n", 0, found.start()) + 1
+        yield line, "out" if found[1] == "Out" else "err", html.unescape(found[3] or "").strip()
+
+
+def _descriptor_redirects(text: str, name: str):
+    """`(line, stream, target)` for each daemon of the daemon descriptor `name`.
+
+    The generator sends both streams of each daemon to its `log`, or to a default file when it names
+    none, so every daemon is one redirect. A descriptor that is not JSON, or not that shape, raises.
+    """
+    whole = json.loads(text)
+    if not isinstance(whole, dict):
+        raise ValueError(f"{name}: the top level is not an object")
+    daemons = whole.get("daemons", [])
+    if not isinstance(daemons, list) or not all(isinstance(one, dict) for one in daemons):
+        raise ValueError(f"{name}: daemons is not a list of objects")
+    at = 0
+    for one in daemons:
+        log = one.get("log") or ""
+        if not isinstance(log, str):
+            raise ValueError(f"{name}: a log that is not text: {log!r}")
+        found = max(text.find(json.dumps(log if log else one.get("name", "")), at), at)
+        at = found
+        yield text.count("\n", 0, found) + 1, "both", log
+
+
+def _unit_redirects(text: str, anywhere: bool = False, joined: bool = False):
+    """`(line, stream, target)` for each systemd output line that names a file.
+
+    With `anywhere`, for text held in source code, the setting may stand mid-line, and a value that
+    starts with neither a file form nor a known non-file word gives the target "", unless it starts
+    as a regular expression does. A setting with no value counts only when `joined` and it ends the
+    text: the code then adds the value to it.
+    """
+    rows = text.split("\n")
+    for line, row in enumerate(rows, 1):
+        if row.lstrip().startswith(("#", ";")):
+            continue
+        found = _UNIT_ANYWHERE.search(row) if anywhere else _UNIT_LINE.match(row)
+        if not found:
+            continue
+        value = found[2].strip()
+        stream = "out" if found[1] == "Output" else "err"
+        file = _UNIT_FILE.match(value)
+        if file:
+            yield line, stream, file[1].strip()
+        elif not anywhere or _UNIT_NO_FILE.match(value) or _UNIT_PATTERN.match(value):
+            continue
+        elif value or (joined and line == len(rows)):
+            yield line, stream, ""
+
+
+def _source_strings(tree: ast.Module):
+    """`(first line, last line, text, joined)` for each string outside docstrings.
+
+    An f-string keeps its `{names}`. `joined` says the string is the left side of a `+`.
+    """
+    nodes = list(_walk(tree))
+    skipped, joined = set(), set()
+    for node in nodes:
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and _is_docstring(node.body[0]):
+                skipped.add(id(node.body[0].value))
+        elif isinstance(node, ast.JoinedStr):
+            skipped.update(id(part) for part in node.values)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            joined.add(id(node.left))
+    for node in nodes:
+        if isinstance(node, ast.JoinedStr):
+            parts = [p.value if isinstance(p, ast.Constant) else f"{{{ast.unparse(p.value)}}}" for p in node.values]
+            yield node.lineno, node.end_lineno, "".join(parts), id(node) in joined
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skipped:
+            yield node.lineno, node.end_lineno, node.value, id(node) in joined
+
+
+def _key_writes(tree: ast.Module):
+    """`(line, stream)` for each place the code sets a launchd output key in a mapping.
+
+    These are a dict display's key, a subscript that is stored to, the first argument of
+    `setdefault` and a keyword of a call. The key is the name itself, or a name the module binds to
+    it. A key name that only stands in a tuple, a comparison or a read is not a write.
+    """
+    def stream(node) -> str | None:
+        if isinstance(node, ast.Name):
+            return bound.get(node.id)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found = _KEY_NAME.fullmatch(node.value.strip())
+            return ("out" if found[1] == "Out" else "err") if found else None
+        return None
+
+    nodes = list(_walk(tree))
+    bound: dict[str, str] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets):
+            if isinstance(node.value, ast.Constant) and (which := stream(node.value)):
+                bound.update({t.id: which for t in node.targets})
+    for node in nodes:
+        keys = []
+        if isinstance(node, ast.Dict):
+            keys = [key for key in node.keys if key is not None]
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+            keys = [node.slice]
+        elif isinstance(node, ast.Call):
+            if getattr(node.func, "attr", None) == "setdefault" and node.args:
+                keys = [node.args[0]]
+            for keyword in node.keywords:
+                found = _KEY_NAME.fullmatch(keyword.arg or "")
+                if found:
+                    yield keyword.value.lineno, "out" if found[1] == "Out" else "err"
+        for key in keys:
+            if which := stream(key):
+                yield key.lineno, which
+
+
+def _python_redirects(text: str, name: str):
+    """`(line, stream, target)` for each place source code writes a job file's output setting."""
+    if not _JOB_KEY.search(text):
+        return
+    tree = ast.parse(text, filename=name)
+    for line, stream in _key_writes(tree):
+        yield line, stream, ""
+    for first, last, value, joined in _source_strings(tree):
+        for line, stream, target in [*_plist_redirects(value), *_unit_redirects(value, anywhere=True, joined=joined)]:
+            yield min(first + line - 1, last), stream, target
+
+
+def _shell_parts(row: str):
+    """The commands of one shell line, cut at each `;`, `&&`, `||` and lone `&` outside quotes."""
+    start = 0
+    for found in _SHELL_PART.finditer(row):
+        if found[2]:
+            yield row[start : found.start()]
+            start = found.end()
+    yield row[start:]
+
+
+def _shell_redirects(text: str):
+    """`(line, stream, target)` for each file that a `nohup` command sends its output to, by `>>` or `>`."""
+    command, first = "", 0
+    for line, row in enumerate(text.split("\n"), 1):
+        if not command and row.lstrip().startswith("#"):
+            continue
+        first = first if command else line
+        if row.endswith("\\"):
+            command += row[:-1] + " "
+            continue
+        command, row = "", command + row
+        for part in _shell_parts(row):
+            if not re.search(r"(?<![\w-])nohup\s", part):
+                continue
+            for found in _APPEND.finditer(part):
+                stream = "err" if found[1] == "2" else "both" if found[1] == "&" or "2>&1" in part else "out"
+                yield first, stream, re.sub(r"[\"']", "", found[2])
+
+
+def _place_of(where: str) -> tuple[str, int]:
+    name, line = where.rsplit(":", 1)
+    return name, int(line)
+
+
+def job_redirects(root: Path, descriptor: str = "", skip: frozenset[str] = frozenset()) -> list[Redirect]:
+    """Every place a file the repo ships sends a job's stdout or stderr to a file.
+
+    It reads launchd keys, systemd `StandardOutput=` and `StandardError=` lines, the same in Python
+    strings, and `>>` or `>` of a `nohup` command in a shell file. `/dev/null` owes nothing. Out and err
+    of one file to one target are one `both`. A target is kept as written, a placeholder too. With
+    `descriptor`, a path from the root, it also reads that daemon descriptor, from which a generator
+    writes the job file. `skip` names more folders a walk does not enter. For each descriptor,
+    each daemon is one `both`, to its `log` or, with none, to a default file the descriptor does not spell.
+
+    In Python code a launchd key counts where the code sets it: as a dict key, a subscript stored to,
+    a `setdefault` or a keyword, by its name or by a name the module binds to it, or in `<key>` text.
+    A systemd setting in a string counts with a file value, with a value this reader cannot place,
+    or with no value when a `+` adds one. So a parser's `startswith("StandardOutput=")`, a pattern
+    such as `StandardOutput=(.*)`, a tuple of key names and a hint that says `StandardOutput=journal`
+    owe nothing.
+
+    A shell file is one named `.sh`, `.bash` or `.zsh`, or one whose first line names `sh`, `bash`,
+    `dash`, `ksh` or `zsh`. Prose is not read: `.md`, `.rst`, `.txt`, `.adoc`, `.asciidoc` and `.org`.
+    Not read either: a Makefile recipe, a Dockerfile, `tee`, a cron line, a plist that a command such
+    as `PlistBuddy` builds, a binary plist, a key name held in a tuple that a loop sets, and a
+    setting whose value a `join` or a second `write` adds. So an empty list says only that none of
+    the forms above is there. A Python file that holds one of the keys and does not parse raises. So
+    does a text file of 1 MB or more that names one, and a file that cannot be opened.
+    """
+    root = Path(root)
+    out = []
+    for name, text in _job_files(root, descriptor, frozenset(skip)):
+        if descriptor and name == descriptor:
+            found = list(_descriptor_redirects(text, name))
+        elif name.endswith(".py"):
+            found = list(_python_redirects(text, name))
+        else:
+            found = [*_plist_redirects(text), *_unit_redirects(text)]
+            if name.endswith(_SHELL_NAME) or _SHELL_LINE.match(text.split("\n", 1)[0]):
+                found += _shell_redirects(text)
+        by_target: dict[str, list[tuple[int, str]]] = {}
+        for line, stream, target in sorted(set(found)):
+            if target != "/dev/null":
+                by_target.setdefault(target, []).append((line, stream))
+        for target, uses in by_target.items():
+            streams = {stream for _, stream in uses}
+            if target and (streams >= {"out", "err"} or "both" in streams):
+                uses = [(uses[0][0], "both")]
+            out += [Redirect(f"{name}:{line}", stream, target) for line, stream in uses]
+    return sorted(out, key=lambda item: (_place_of(item.where), item.stream))
+
+
+def shared_targets(found: list[Redirect]) -> dict[str, list[str]]:
+    """Each target that more than one job file names, with the `path:line` of each use.
+
+    A target with `$`, `{`, `%`, `<` or `@` in it is not spelled out: two files that write the same
+    placeholder may mean two files on disk, so such a target is never called shared.
+    """
+    uses: dict[str, set[str]] = {}
+    for item in found:
+        if item.target and not _NOT_SPELLED.search(item.target):
+            uses.setdefault(item.target, set()).add(item.where)
+    return {
+        target: sorted(places, key=_place_of)
+        for target, places in sorted(uses.items())
+        if len({_place_of(where)[0] for where in places}) > 1
+    }
+
+
 def unbounded_sinks(
     root: Path,
     files: list[str],
@@ -2544,6 +2944,7 @@ def census(
         "eager_log_calls": len(eager_log_calls(root, files)),
         "stdout_prints": len(prints(root, files)),
         "silent_excepts": len(silent_excepts(root, files)),
+        "loop_handlers_that_warn_and_go_on": len(loop_handlers_that_go_on(root, files)),
         "setups": len(program_setups(root, files)),
         "level_settings": sorted(level_settings(root, files)),
         "set_level_calls": len(set_level_calls(root, files)),
@@ -2555,8 +2956,15 @@ def census(
 
 
 if __name__ == "__main__":
-    for arg in sys.argv[1:]:
+    listing = sys.argv[1:2] == ["--loop-handlers"]
+    for arg in sys.argv[2 if listing else 1 :]:
         try:
-            print(json.dumps(census(Path(arg))))
+            if listing:
+                root = Path(arg)
+                sites = loop_handlers_that_go_on(root, python_files(root))
+                row = {"root": str(root), "loop_handlers_that_warn_and_go_on": sites}
+            else:
+                row = census(Path(arg))
+            print(json.dumps(row))
         except (SyntaxError, OSError, subprocess.SubprocessError) as error:
             print(json.dumps({"root": arg, "error": f"{type(error).__name__}: {error}"}))
