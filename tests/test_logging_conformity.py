@@ -618,7 +618,7 @@ def _child(switch_file: Path):
     """
     with socket.create_server(("localhost", 0)) as free:
         port = free.getsockname()[1]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BAMBU_")}
+    env = log_checks.Env({k: v for k, v in os.environ.items() if not k.startswith("BAMBU_")})
     env |= {"BAMBU_HOSTNAME": "localhost", "BAMBU_ACCESS_CODE": "made-up", "BAMBU_CAMERA": "jpeg",
             SWITCH_SETTING: str(switch_file), "PYTHONDONTWRITEBYTECODE": "1"}  # fmt: skip
 
